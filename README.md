@@ -40,10 +40,9 @@ curl -X POST http://localhost:8000/research \
 POST /research
   Stage 1: 清洗校验（判空/长度/去特殊字符）
   Stage 2: 任务分解（LLM 拆解为子问题）
-  Stage 3→4→5 循环（最多 2 轮）:
-      3. 搜索计划生成（关键词 + 来源 + 策略）
-      4. ReAct 信息采集（搜索 + 自动抓取正文，带域名黑名单/缓存/并发）
-      5. 反思评估（信息不足则回 Stage 3 补充）
+  Stage 3: 搜索计划生成（LLM 并行生成，5 个子问题并发）
+  Stage 4: 确定性采集（并行预采 + 逐关键词执行，零 LLM 调用）
+  Stage 5: 反思评估（LLM 判断信息是否充足，最多 1 轮）
   Stage 6: 报告生成（结构化 JSON）
 ```
 

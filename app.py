@@ -23,8 +23,7 @@ app.add_middleware(
 )
 
 MAX_LENGTH = 2000
-MAX_REACT_STEPS = 15
-MAX_REFLECT_ROUNDS = 2
+MAX_REFLECT_ROUNDS = 1
 
 # ── LLM 配置 ──
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://opencode.ai/zen/v1")
@@ -35,7 +34,7 @@ def get_llm():
     key = os.getenv("LLM_API_KEY") or os.getenv("OPENCODE_API_KEY")
     if not key:
         raise RuntimeError("请设置 LLM_API_KEY 或 OPENCODE_API_KEY 环境变量")
-    return OpenAI(api_key=key, base_url=LLM_BASE_URL, timeout=60)
+    return OpenAI(api_key=key, base_url=LLM_BASE_URL, timeout=120)
 
 
 class Input(BaseModel):
@@ -127,8 +126,9 @@ SEARCH_PLAN_PROMPT = """当前时间：{now}
 
 def stage3_plan(subproblems: list) -> list:
     client = get_llm()
-    results = []
-    for sp in subproblems:
+    results = [None] * len(subproblems)
+
+    def plan_one(i: int, sp: dict) -> tuple[int, dict]:
         resp = client.chat.completions.create(
             model=LLM_MODEL,
             messages=[
@@ -141,26 +141,27 @@ def stage3_plan(subproblems: list) -> list:
             temperature=0.3,
         )
         plan = _parse_json(resp.choices[0].message.content)
-        results.append({**sp, "search_plan": plan})
+        return i, {**sp, "search_plan": plan}
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(plan_one, i, sp) for i, sp in enumerate(subproblems)]
+        for f in as_completed(futures):
+            i, result = f.result()
+            results[i] = result
     return results
 
 
 # ═══════════════════════════════════════════════
-# Stage 4: 信息采集 (优化版 v2)
+# Stage 4: 信息采集 (确定性执行)
 # ═══════════════════════════════════════════════
-#   P0 - 域名黑名单：403 域名记入黑名单，后续不再请求
-#   P0 - 智能搜索：仅 fetch 非黑名单域名的链接
-#   P1 - 子问题止损：同一子问题连续 N 步失败自动跳过
-#   P1 - 观察摘要化：只存关键段落，不存全文
-#   P2 - Reflection 输出具体搜索词，而非空泛建议
-#   P3 - 并发预采
+# 不再使用 LLM 驱动的 ReAct 循环，改为：
+#   1. 并发预采所有子问题的首批关键词
+#   2. 对每个子问题，依次执行剩余 keyword_groups
+#   3. 零 LLM 调用，纯网络请求
 # ═══════════════════════════════════════════════
 
 _search_cache: dict[str, list[dict]] = {}
 _domain_blacklist: set[str] = set()
-_stuck_subproblems: set[int] = set()
-_subproblem_failures: dict[int, int] = {}
-MAX_SUBPROBLEM_FAILURES = 2
 
 
 def _domain(url: str) -> str:
@@ -191,18 +192,16 @@ def web_search(query: str, max_results: int = 5) -> list[dict]:
 
 
 def web_fetch(url: str) -> tuple[str, bool]:
-    """返回 (正文摘要, 是否成功)"""
     d = _domain(url)
     if d in _domain_blacklist:
         return f"[跳过] {d} 已被加入黑名单", False
-
     try:
         resp = requests.get(url, timeout=10, headers={
             "User-Agent": "Mozilla/5.0 (compatible; ResearchBot/1.0)"
         })
         if resp.status_code == 403:
             _domain_blacklist.add(d)
-            return f"[403 被拒] {d} 已加入黑名单，后续不再请求", False
+            return f"[403 被拒] {d} 已加入黑名单", False
         resp.raise_for_status()
         soup = BeautifulSoup(resp.text, "html.parser")
         for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
@@ -216,37 +215,25 @@ def web_fetch(url: str) -> tuple[str, bool]:
         return f"[抓取失败] {url}: {e}", False
 
 
-def _summarize(text: str, query: str, max_chars: int = 800) -> str:
-    """P1: 观察摘要化 — 前 400 字 + 含关键词的段落，控制上下文大小"""
-    head = text[:400]
-    if len(text) <= 400:
+def _summarize(text: str, query: str = "", max_chars: int = 500) -> str:
+    head = text[:200]
+    if len(text) <= 200:
         return head
-    tail = ""
+    tail_lines = []
     if query:
         words = query.lower().split()
-        for line in text[400:].split("\n"):
+        for line in text[200:].split("\n"):
             if any(w in line.lower() for w in words):
-                tail += line.strip()[:200] + "\n"
+                tail_lines.append(line.strip()[:150])
+                if len(tail_lines) >= 3:
+                    break
     result = head
-    if tail:
-        result += "\n…(关键段落)…\n" + tail[:400]
+    if tail_lines:
+        result += "\n…(关键段落)…\n" + "\n".join(tail_lines)
     return result[:max_chars]
 
 
-def web_search_only(query: str) -> str:
-    """P0: 仅搜索，返回搜索结果摘要（不 fetch）"""
-    results = web_search(query)
-    lines = [f"搜索结果: {len(results)} 条"]
-    for r in results[:5]:
-        d = _domain(r.get("url", ""))
-        tag = " ⛔ 黑名单" if d in _domain_blacklist else ""
-        lines.append(f"  - {r['title']} [{d}]{tag}")
-        lines.append(f"    {r['snippet'][:150]}")
-    return "\n".join(lines)
-
-
 def web_search_and_fetch(query: str) -> str:
-    """P0: 搜索后智能抓取 — 跳过黑名单域名，只 fetch 可抓的链接"""
     results = web_search(query)
     lines = [f"搜索结果: {len(results)} 条"]
     for r in results[:5]:
@@ -254,8 +241,6 @@ def web_search_and_fetch(query: str) -> str:
         tag = " ⛔ 黑名单" if d in _domain_blacklist else ""
         lines.append(f"  - {r['title']} [{d}]{tag}")
         lines.append(f"    {r['snippet'][:150]}")
-
-    # 找第一条不在黑名单的有效链接抓取
     for r in results:
         d = _domain(r.get("url", ""))
         if r.get("url") and d not in _domain_blacklist:
@@ -264,208 +249,43 @@ def web_search_and_fetch(query: str) -> str:
             lines.append(body)
             break
     else:
-        lines.append("\n(无可抓取的有效链接，仅返回搜索结果)")
-
+        lines.append("\n(无可抓取的有效链接)")
     return "\n".join(lines)
 
 
-def _parallel_initial_harvest(subproblems_with_plan: list) -> dict:
-    """P3: 并发搜索所有子问题的首批关键词"""
+def stage4_collect(subproblems_with_plan: list) -> dict:
+    """确定性采集：并行预采 + 逐子问题执行剩余关键词，零 LLM 调用"""
     kb: dict = {sp["id"]: [] for sp in subproblems_with_plan}
 
-    def harvest_one(sp: dict) -> tuple[int, str, str]:
-        keywords = (sp.get("search_plan") or {}).get("keyword_groups", [])
-        kw = keywords[0] if keywords else sp["question"]
+    def harvest(sp: dict, kw: str) -> tuple[int, str, str]:
         obs = web_search_and_fetch(kw)
         return sp["id"], kw, obs
 
+    # 并发预采所有子问题的首批关键词
+    first_kws = []
+    for sp in subproblems_with_plan:
+        keywords = (sp.get("search_plan") or {}).get("keyword_groups", [])
+        kw = keywords[0] if keywords else sp["question"]
+        first_kws.append((sp, kw))
+
     with ThreadPoolExecutor(max_workers=5) as pool:
-        futures = [pool.submit(harvest_one, sp) for sp in subproblems_with_plan]
+        futures = [pool.submit(harvest, sp, kw) for sp, kw in first_kws]
         for f in as_completed(futures):
             sp_id, kw, obs = f.result()
-            kb[sp_id].append({"source": f"[并行预采] {kw}", "content": obs})
+            kb[sp_id].append({"source": f"[预采] {kw}", "content": obs})
 
-    return kb
+    # 对每个子问题，执行剩余关键词
+    for sp in subproblems_with_plan:
+        keywords = (sp.get("search_plan") or {}).get("keyword_groups", [])
+        for kw in keywords[1:]:
+            obs = web_search_and_fetch(kw)
+            kb[sp["id"]].append({"source": kw, "content": obs})
 
-
-REACT_SYSTEM_PROMPT = """当前时间：{now}
-
-你是一个研究助手，正在通过 ReAct 循环收集信息来回答研究问题。
-
-## 策略提示
-- **智能抓取**: web_search_and_fetch 会自动跳过 G2、Capterra 等反爬域名，无需再试
-- **避免重复**: 不要搜索已搜过的关键词（看历史记录）
-- **止损**: 若某子问题连续搜不到有效新信息，直接标记它已 covered 并转向其他
-- **搜到即用**: 搜索结果中的 snippet 已经有价值，不一定非要抓全文
-
-## 研究问题
-{question}
-
-## 子问题列表
-{subproblems}
-
-## 黑名单域名
-{blacklist}
-
-## 已跳过的问题
-{stuck}
-
-## 可用工具
-
-1. web_search_and_fetch: 搜索 + 自动抓取非黑名单域名的正文（推荐）
-   输入: {{"action": "web_search_and_fetch", "action_input": "搜索关键词"}}
-
-2. web_search_only: 仅搜索，不抓取，适合快速探索
-   输入: {{"action": "web_search_only", "action_input": "搜索关键词"}}
-
-3. web_fetch: 抓取指定 URL 正文
-   输入: {{"action": "web_fetch", "action_input": "https://..."}}
-
-4. finish: 信息收集完毕
-   输入: {{"action": "finish", "action_input": "收集完成"}}
-
-## 输出格式
-
-JSON：
-- thought: 思考过程
-- action: web_search_and_fetch / web_search_only / web_fetch / finish
-- action_input: 工具参数
-- target_subproblem: 针对的子问题编号
-- covered_subproblems: 已覆盖的子问题列表（action 为 finish 时必填）
-
-只输出 JSON。"""
-
-
-def _format_knowledge(kb: dict) -> str:
-    lines = []
-    for sp_id, obs in kb.items():
-        if sp_id in _stuck_subproblems:
-            continue
-        if obs:
-            lines.append(f"子问题 {sp_id}:")
-            for o in obs[-3:]:
-                preview = o["content"][:200]
-                lines.append(f"  - [{o['source']}] {preview}")
-    return "\n".join(lines)
-
-
-def _format_history(history: list) -> str:
-    lines = []
-    for h in history[-5:]:
-        lines.append(f"Step {h['step']}: {h['action']}({h['action_input'][:80]})")
-    return "\n".join(lines)
-
-
-def _store_observation(kb: dict, target_id: int | None, source: str, content: str):
-    if target_id and target_id in kb:
-        kb[target_id].append({"source": source, "content": content})
-    else:
-        for sp_id in kb:
-            kb[sp_id].append({"source": source, "content": content})
-
-
-def _check_stuck(target_id: int | None, observation: str):
-    """P1: 同一子问题连续失败 → 标记 stuck"""
-    if not target_id:
-        return
-    is_fail = "[403" in observation or "[跳过]" in observation or "[抓取失败]" in observation
-    if is_fail:
-        _subproblem_failures[target_id] = _subproblem_failures.get(target_id, 0) + 1
-        if _subproblem_failures[target_id] >= MAX_SUBPROBLEM_FAILURES:
-            _stuck_subproblems.add(target_id)
-    else:
-        _subproblem_failures[target_id] = 0
-
-
-def stage4_react_loop(question: str, subproblems_with_plan: list) -> dict:
-    client = get_llm()
-    sub_summary = "\n".join(
-        f"  {sp['id']}. {sp['question']} (目的: {sp['rationale']})"
-        for sp in subproblems_with_plan
-    )
-
-    knowledge_base = _parallel_initial_harvest(subproblems_with_plan)
-    history = []
-
-    for step in range(1, MAX_REACT_STEPS + 1):
-        stuck_str = ", ".join(str(s) for s in sorted(_stuck_subproblems)) or "无"
-        blacklist_str = ", ".join(sorted(_domain_blacklist)) or "无"
-
-        collected = _format_knowledge(knowledge_base)
-        history_block = _format_history(history)
-
-        user_prompt = f"""当前步骤: {step}/{MAX_REACT_STEPS}
-
-## 已收集信息
-{collected or '暂无'}
-
-## 黑名单域名
-{blacklist_str}
-
-## 已跳过的问题
-{stuck_str}
-
-## 历史记录
-{history_block or '暂无'}
-
-请决定下一步行动。"""
-
-        resp = client.chat.completions.create(
-            model=LLM_MODEL,
-            messages=[
-                {"role": "system", "content": REACT_SYSTEM_PROMPT.format(
-                    now=_now_str(),
-                    question=question,
-                    subproblems=sub_summary,
-                    blacklist=blacklist_str,
-                    stuck=stuck_str,
-                )},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0.3,
-        )
-
-        decision = _parse_json(resp.choices[0].message.content)
-        action = decision.get("action")
-        action_input = decision.get("action_input", "")
-        thought = decision.get("thought", "")
-        target = decision.get("target_subproblem")
-        if isinstance(target, list):
-            target = target[0] if target else None
-            covered = decision.get("covered_subproblems", [])
-            break
-
-        if action == "web_search_and_fetch":
-            observation = web_search_and_fetch(action_input)
-        elif action == "web_search_only":
-            observation = web_search_only(action_input)
-        elif action == "web_fetch":
-            body, _ = web_fetch(action_input)
-            observation = body
-        else:
-            observation = f"未知工具: {action}"
-
-        step_record = {
-            "step": step,
-            "thought": thought,
-            "action": action,
-            "action_input": action_input,
-            "target_subproblem": target,
-            "observation": observation,
-        }
-        history.append(step_record)
-        _store_observation(knowledge_base, target, action_input, observation)
-        _check_stuck(target, observation)
-
-    else:
-        covered = list(knowledge_base.keys())
-
+    covered = [sp["id"] for sp in subproblems_with_plan]
     return {
-        "knowledge_base": {str(k): v for k, v in knowledge_base.items()},
-        "history": history,
-        "total_steps": step,
+        "knowledge_base": {str(k): v for k, v in kb.items()},
+        "total_steps": 0,
         "covered_subproblems": covered,
-        "stuck_subproblems": sorted(_stuck_subproblems),
     }
 
 
@@ -501,6 +321,16 @@ REFLECT_PROMPT = """当前时间：{now}
   - action: 具体下一步搜索方向（不足时填写，如："搜索 XXX 相关文章"、"从 YYY 角度再查"），而不是只列关键词
 
 只输出 JSON，不要额外文字。"""
+
+
+def _format_knowledge(kb: dict) -> str:
+    lines = []
+    for sp_id, obs in kb.items():
+        if obs:
+            lines.append(f"子问题 {sp_id}:")
+            for o in obs[-3:]:
+                lines.append(f"  - [{o['source']}] {o['content'][:200]}")
+    return "\n".join(lines)
 
 
 def stage5_reflect(question: str, knowledge_base: dict) -> dict:
@@ -574,8 +404,8 @@ def stage6_report(question: str, knowledge_base: dict) -> dict:
             )
             return _parse_json(resp.choices[0].message.content)
         except Exception as e:
-            if attempt == 0 and "Connection" in str(e):
-                knowledge_full = knowledge_full[:6000]
+            if attempt == 0:
+                knowledge_full = knowledge_full[:3000]
                 continue
             raise
 
@@ -584,14 +414,14 @@ def _format_knowledge_full(kb: dict) -> str:
     lines = []
     total_chars = 0
     for sp_id, obs in kb.items():
-        if total_chars > 8000:
+        if total_chars > 4000:
             lines.append(f"\n## 子问题 {sp_id} (内容已截断)")
             break
         lines.append(f"\n## 子问题 {sp_id}")
         for i, o in enumerate(obs, 1):
-            preview = o["content"][:400]
+            preview = o["content"][:300]
             total_chars += len(preview) + len(o["source"])
-            if total_chars > 8000:
+            if total_chars > 4000:
                 break
             lines.append(f"  来源: {o['source']}")
             lines.append(f"  内容: {preview}")
@@ -604,69 +434,51 @@ def _format_knowledge_full(kb: dict) -> str:
 
 @app.post("/research")
 def research(inp: Input):
-    # 重置模块级缓存，避免跨请求污染
     _search_cache.clear()
     _domain_blacklist.clear()
-    _stuck_subproblems.clear()
-    _subproblem_failures.clear()
 
-    # Stage 1: 清洗校验
     try:
         cleaned = stage1_clean(inp.text)
     except ValueError as e:
         return {"error": str(e)}
 
-    # Stage 2: 任务分解
     try:
         subproblems = stage2_decompose(cleaned)
     except RuntimeError as e:
         return {"error": str(e)}
 
-    # Stage 3→4→5 循环：搜索计划 → 采集 → 评估，最多 MAX_REFLECT_ROUNDS 轮
     subproblems_with_plan = []
-    react_result = {}
+    collect_result = {}
     assessment_history = []
 
     for round_num in range(1, MAX_REFLECT_ROUNDS + 1):
-        # Stage 3: 搜索计划生成
         try:
             subproblems_with_plan = stage3_plan(subproblems)
         except RuntimeError as e:
             return {"error": str(e)}
 
-        # Stage 4: ReAct 信息采集
         try:
-            react_result = stage4_react_loop(cleaned, subproblems_with_plan)
+            collect_result = stage4_collect(subproblems_with_plan)
         except RuntimeError as e:
             return {"error": str(e)}
 
-        # Stage 5: 反思评估
         try:
-            assessment = stage5_reflect(cleaned, react_result["knowledge_base"])
+            assessment = stage5_reflect(cleaned, collect_result["knowledge_base"])
         except RuntimeError as e:
             return {"error": str(e)}
 
-        assessment_history.append({
-            "round": round_num,
-            "assessment": assessment,
-        })
+        assessment_history.append({"round": round_num, "assessment": assessment})
 
         if assessment.get("all_sufficient"):
             break
 
-        # 信息不足：按评估结果筛选出不足的子问题，更新 subproblems 后继续下一轮
         gaps = [a for a in assessment.get("assessment", []) if a.get("status") != "足够"]
         if gaps:
             gap_ids = {g["id"] for g in gaps}
-            gap_ids -= _stuck_subproblems
             subproblems = [sp for sp in subproblems if sp["id"] in gap_ids]
-    else:
-        # 达到最大轮数仍不足，继续生成报告
-        pass
 
-    # Stage 6: 报告生成
     try:
-        report = stage6_report(cleaned, react_result["knowledge_base"])
+        report = stage6_report(cleaned, collect_result["knowledge_base"])
     except RuntimeError as e:
         return {"error": str(e)}
 
@@ -674,7 +486,7 @@ def research(inp: Input):
         "original": inp.text,
         "cleaned": cleaned,
         "subproblems": subproblems_with_plan,
-        "react": react_result,
+        "collection": collect_result,
         "reflection": assessment_history,
         "report": report,
     }
